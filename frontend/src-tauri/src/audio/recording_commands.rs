@@ -17,6 +17,9 @@ use super::{
     parse_audio_device,
     default_input_device,   // Get default microphone
     default_output_device,  // Get default system audio
+    list_audio_devices,
+    AudioDevice,
+    DeviceType,
     RecordingManager,
     DeviceEvent,
     DeviceMonitorType
@@ -44,6 +47,160 @@ static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 // Listener ID for proper cleanup - prevents microphone from staying active after recording stops
 static TRANSCRIPT_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
+
+fn is_zoom_process_name(process_name: &str) -> bool {
+    process_name.contains("zoom")
+        || process_name.contains("zoom.us")
+        || process_name.contains("zoomaudio")
+}
+
+fn is_zoom_running() -> bool {
+    let system = sysinfo::System::new_all();
+
+    let zoom_running = system.processes().values().any(|process| {
+        let process_name = process.name().to_string_lossy().to_lowercase();
+        is_zoom_process_name(&process_name)
+    });
+
+    if zoom_running {
+        info!("🟦 Zoom process detected - enabling Zoom-aware audio device selection");
+    }
+
+    zoom_running
+}
+
+fn score_zoom_output_device(name: &str) -> u8 {
+    let lower_name = name.to_lowercase();
+    let mut score = 0u8;
+
+    if lower_name.contains("zoom") {
+        score += 4;
+    }
+    if lower_name.contains("voiceengine") {
+        score += 3;
+    }
+    if lower_name.contains("output") {
+        score += 1;
+    }
+    if lower_name.contains("monitor") {
+        score += 1;
+    }
+
+    score
+}
+
+async fn find_zoom_system_audio_device() -> Option<AudioDevice> {
+    let devices = match list_audio_devices().await {
+        Ok(devices) => devices,
+        Err(e) => {
+            warn!("Failed to enumerate audio devices for Zoom detection: {}", e);
+            return None;
+        }
+    };
+
+    let candidate = devices
+        .into_iter()
+        .filter(|d| d.device_type == DeviceType::Output)
+        .filter(|d| {
+            let lower_name = d.name.to_lowercase();
+            lower_name.contains("zoom") || lower_name.contains("voiceengine")
+        })
+        .max_by_key(|d| score_zoom_output_device(&d.name));
+
+    if let Some(ref device) = candidate {
+        info!("🟦 Zoom-aware system audio device selected: '{}'", device.name);
+    } else {
+        info!("🟦 Zoom is active but no dedicated Zoom output device was found");
+    }
+
+    candidate
+}
+
+async fn resolve_system_audio_device(preferred_system_name: Option<String>) -> Option<Arc<AudioDevice>> {
+    let zoom_running = is_zoom_running();
+
+    match preferred_system_name {
+        Some(pref_name) => {
+            info!("🔊 Attempting to use preferred system audio: '{}'", pref_name);
+            match parse_audio_device(&pref_name) {
+                Ok(device) => {
+                    info!("✅ Using preferred system audio: '{}'", device.name);
+                    Some(Arc::new(device))
+                }
+                Err(e) => {
+                    warn!("⚠️ Preferred system audio '{}' not available: {}", pref_name, e);
+
+                    if zoom_running {
+                        if let Some(zoom_device) = find_zoom_system_audio_device().await {
+                            return Some(Arc::new(zoom_device));
+                        }
+                    }
+
+                    warn!("   Falling back to system default...");
+                    match default_output_device() {
+                        Ok(device) => {
+                            info!("✅ Using default system audio: '{}'", device.name);
+                            Some(Arc::new(device))
+                        }
+                        Err(default_err) => {
+                            warn!("⚠️ No system audio available (preferred and default both failed): {}", default_err);
+                            warn!("   Recording will continue with microphone only");
+                            None // System audio is optional
+                        }
+                    }
+                }
+            }
+        }
+        None => {
+            if zoom_running {
+                if let Some(zoom_device) = find_zoom_system_audio_device().await {
+                    return Some(Arc::new(zoom_device));
+                }
+            }
+
+            info!("🔊 No system audio preference set, using system default");
+            match default_output_device() {
+                Ok(device) => {
+                    info!("✅ Using default system audio: '{}'", device.name);
+                    Some(Arc::new(device))
+                }
+                Err(e) => {
+                    warn!("⚠️ No default system audio available: {}", e);
+                    warn!("   Recording will continue with microphone only");
+                    None // System audio is optional
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn is_zoom_active() -> bool {
+    is_zoom_running()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_process_name_detection_handles_common_variants() {
+        assert!(is_zoom_process_name("zoom"));
+        assert!(is_zoom_process_name("zoom.us"));
+        assert!(is_zoom_process_name("zoomaudioagent"));
+        assert!(!is_zoom_process_name("teams"));
+    }
+
+    #[test]
+    fn zoom_output_scoring_prioritizes_zoom_voiceengine_devices() {
+        let generic = score_zoom_output_device("Built-in Output");
+        let zoom_named = score_zoom_output_device("ZoomAudioDevice Output");
+        let voiceengine_named = score_zoom_output_device("VoiceEngine Monitor");
+
+        assert!(zoom_named > generic);
+        assert!(voiceengine_named > generic);
+    }
+}
 
 // ============================================================================
 // PUBLIC TYPES
@@ -172,46 +329,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // ============================================================================
     // SYSTEM AUDIO DEVICE RESOLUTION: Preference → Default → None (optional)
     // ============================================================================
-    let system_device = match preferred_system_name {
-        Some(pref_name) => {
-            info!("🔊 Attempting to use preferred system audio: '{}'", pref_name);
-            match parse_audio_device(&pref_name) {
-                Ok(device) => {
-                    info!("✅ Using preferred system audio: '{}'", device.name);
-                    Some(Arc::new(device))
-                }
-                Err(e) => {
-                    warn!("⚠️ Preferred system audio '{}' not available: {}", pref_name, e);
-                    warn!("   Falling back to system default...");
-                    match default_output_device() {
-                        Ok(device) => {
-                            info!("✅ Using default system audio: '{}'", device.name);
-                            Some(Arc::new(device))
-                        }
-                        Err(default_err) => {
-                            warn!("⚠️ No system audio available (preferred and default both failed): {}", default_err);
-                            warn!("   Recording will continue with microphone only");
-                            None // System audio is optional
-                        }
-                    }
-                }
-            }
-        }
-        None => {
-            info!("🔊 No system audio preference set, using system default");
-            match default_output_device() {
-                Ok(device) => {
-                    info!("✅ Using default system audio: '{}'", device.name);
-                    Some(Arc::new(device))
-                }
-                Err(e) => {
-                    warn!("⚠️ No default system audio available: {}", e);
-                    warn!("   Recording will continue with microphone only");
-                    None // System audio is optional
-                }
-            }
-        }
-    };
+    let system_device = resolve_system_audio_device(preferred_system_name).await;
 
     // Always ensure a meeting name is set so incremental saver initializes
     let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
@@ -357,11 +475,16 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     };
 
     let system_device = if let Some(ref name) = system_device_name {
-        Some(Arc::new(parse_audio_device(name).map_err(|e| {
-            format!("Invalid system device '{}': {}", name, e)
-        })?))
+        match parse_audio_device(name) {
+            Ok(device) => Some(Arc::new(device)),
+            Err(e) => {
+                warn!("⚠️ Selected system device '{}' is invalid/unavailable: {}", name, e);
+                warn!("   Falling back to Zoom-aware/default system audio resolution...");
+                resolve_system_audio_device(None).await
+            }
+        }
     } else {
-        None
+        resolve_system_audio_device(None).await
     };
 
     // Async-first approach for custom devices - no more blocking operations!
